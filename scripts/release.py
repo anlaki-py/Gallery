@@ -98,6 +98,15 @@ def verify_apk(path, tools, version_name, version_code):
     return certificates[0].lower()
 
 
+AI_JNI_METHODS = {
+    'Lcom/google/ai/edge/litertlm/InputData$Text;': ('Virtual methods', 'getText', '()Ljava/lang/String;'),
+    'Lcom/google/ai/edge/litertlm/InputData$Audio;': ('Virtual methods', 'getBytes', '()[B'),
+    'Lcom/google/ai/edge/litertlm/InputData$Image;': ('Virtual methods', 'getBytes', '()[B'),
+    'Lcom/google/ai/edge/litertlm/EmbeddingResponse;': ('Direct methods', '<init>', '([F)V'),
+    'Lcom/google/ai/edge/litertlm/LiteRtLmJniException;': ('Direct methods', '<init>', '(Ljava/lang/String;)V'),
+}
+
+
 def ai_message_descriptor(mapping):
     """Resolve the message name; R8 may omit mappings for unchanged fields."""
     message = 'com.google.mediapipe.proto.MediaPipeLoggingProto$SystemInfo'
@@ -107,8 +116,23 @@ def ai_message_descriptor(mapping):
     return 'L' + match[1].replace('.', '/') + ';'
 
 
+def _dex_block(section, heading):
+    match = re.search(
+        rf'{re.escape(heading)}\s*-(.*?)(?:Static fields\s*-|Instance fields\s*-|Direct methods\s*-|Virtual methods\s*-|\Z)',
+        section, re.S)
+    return match[1] if match else ''
+
+
+def _has_dex_member(block, name, descriptor):
+    return bool(re.search(
+        rf"name\s*:\s*'{re.escape(name)}'\s+type\s*:\s*'{re.escape(descriptor)}'",
+        block))
+
+
 def verify_ai_apk(path, tools, descriptor):
-    """Check declared DEX fields, not just string references or R8 mapping entries."""
+    """Check declared DEX fields and JNI classes/methods, not just R8 mapping entries."""
+    required = {descriptor: ('Instance fields', 'platform_', 'I'), **AI_JNI_METHODS}
+    remaining = set(required)
     with zipfile.ZipFile(path) as archive, tempfile.TemporaryDirectory() as directory:
         for name in archive.namelist():
             if not re.fullmatch(r'classes(?:[2-9]|[1-9][0-9]+)?\.dex', name):
@@ -118,13 +142,17 @@ def verify_ai_apk(path, tools, descriptor):
             dump = run(str(tools / 'dexdump'), str(dex))
             for section in re.split(r'(?m)^Class #\d+\b', dump):
                 found = re.search(r"Class descriptor\s*:\s*'([^']+)'", section)
-                if not found or found[1] != descriptor:
+                if not found or found[1] not in remaining:
                     continue
-                fields = re.search(r'Instance fields\s*-(.*?)(?:Direct methods|Virtual methods|\Z)', section, re.S)
-                if fields and re.search(r"name\s*:\s*'platform_'\s+type\s*:\s*'I'", fields[1]):
+                target = found[1]
+                heading, member, member_type = required[target]
+                if not _has_dex_member(_dex_block(section, heading), member, member_type):
+                    raise ValueError(f'{path.name}: AI runtime member {target}.{member}{member_type} is missing or renamed in DEX')
+                remaining.remove(target)
+                if not remaining:
                     return
-                raise ValueError(f'{path.name}: AI startup field SystemInfo.platform_ is missing or renamed in DEX')
-    raise ValueError(f'{path.name}: AI startup SystemInfo class is missing from DEX')
+    missing = ', '.join(sorted(remaining))
+    raise ValueError(f'{path.name}: AI runtime DEX classes missing: {missing}')
 
 
 def assets():
